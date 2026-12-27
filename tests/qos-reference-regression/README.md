@@ -4,7 +4,7 @@ NanoNNG submodule pinned to the fork's reference-cleanup commit. No default bran
 
 ## Build (native)
 Clone this fork's fix branch, initialize its exact submodules. With a C toolchain,
-CMake, Make/Ninja, and Mbed TLS development libraries installed, configure:
+CMake, Make/Ninja, and Mbed TLS development libraries installed, configure (CMake 4.x may require `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`):
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNNG_ENABLE_SQLITE=ON -DNNG_ENABLE_TLS=ON -DNNG_ENABLE_QUIC=OFF -DNNG_TESTS=ON
 cmake --build build -j4 --target nanomq mqtt_qos_db_test
@@ -20,13 +20,19 @@ gate. Do not replace production images before complete acceptance.
 
 ## Real loopback probe
 Install paho-mqtt==2.1.0 in a disposable environment. Use fresh output paths;
-the script binds an ephemeral loopback TCP port only, disables command IPC,
+the script binds an ephemeral loopback TCP, TLS or WebSocket port only, disables command IPC,
 starts and stops its own broker, and never accesses a remote broker.
 ```sh
 python tests/qos-reference-regression/probe.py --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-single --events 1
 python tests/qos-reference-regression/probe.py --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-restart --events 100 --burst --restart
 python tests/qos-reference-regression/probe.py --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-both --events 100 --both-offline --restart
 python tests/qos-reference-regression/probe.py --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-stress --events 1000 --burst --restart
+```
+TLS and WebSocket exercises (TLS generates a disposable certificate with IP SAN;
+client trust is explicit, no verification bypass):
+```sh
+python tests/qos-reference-regression/probe.py --transport tls --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-tls --events 1 --restart
+python tests/qos-reference-regression/probe.py --transport ws --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-ws --events 1 --restart
 ```
 The window is 16 and QoS is 2; SQLite and batch_resend are enabled. Default retry
 interval is 10s; use `--retry-interval 1` for an explicit diagnostic comparison.

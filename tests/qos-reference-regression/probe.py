@@ -28,8 +28,10 @@ def counts(root):
                     return {'rows':rows,'bodies':db.execute('select count(*) from t_msg').fetchone()[0],'dangling':db.execute('select count(*) from t_main t left join t_msg m on t.m_id=m.id where t.m_id>0 and m.id is null').fetchone()[0]}
         except sqlite3.Error:pass
     return None
-def client(cid, port, sub=False, manual=False):
-    c=mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,cid,protocol=mqtt.MQTTv5,manual_ack=manual)
+def client(cid, port, sub=False, manual=False, transport="tcp", cert=None):
+    c=mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,cid,protocol=mqtt.MQTTv5,manual_ack=manual,transport="websockets" if transport=="ws" else "tcp")
+    if transport=="ws": c.ws_set_options(path="/mqtt")
+    if transport=="tls": c.tls_set(ca_certs=str(cert))
     connected,subscribed=threading.Event(),threading.Event()
     messages=[]
     def on_connect(c,u,flags,reason,props):
@@ -47,9 +49,16 @@ def client(cid, port, sub=False, manual=False):
 def stop_client(c):
     c.disconnect();c.loop_stop()
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--binary',required=True);ap.add_argument('--events',type=int,default=1);ap.add_argument('--restart',action='store_true');ap.add_argument("--retry-interval",type=int,default=10,choices=range(1,61),metavar="SECONDS");ap.add_argument("--burst",action="store_true");ap.add_argument("--both-offline",action="store_true");ap.add_argument("--out",required=True);args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--binary',required=True);ap.add_argument('--events',type=int,default=1);ap.add_argument('--restart',action='store_true');ap.add_argument("--transport",choices=["tcp","ws","tls"],default="tcp");ap.add_argument("--retry-interval",type=int,default=10,choices=range(1,61),metavar="SECONDS");ap.add_argument("--burst",action="store_true");ap.add_argument("--both-offline",action="store_true");ap.add_argument("--out",required=True);args=ap.parse_args()
     root=pathlib.Path(args.out).resolve();root.mkdir(parents=True,exist_ok=False);port=free_port()
     conf=root/'nanomq.conf'
+    cert=root/'cert.pem'
+    if args.transport=='tls':
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',str(root/'key.pem'),'-out',str(cert),'-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        (root/'key.pem').chmod(0o600)
+        listen=f'listeners.ssl {{ bind = "127.0.0.1:{port}"\n certfile = "{cert}"\n keyfile = "{root}/key.pem"\n verify_peer = false }}'
+    elif args.transport=='ws': listen=f'listeners.ws {{ bind = "127.0.0.1:{port}/mqtt" }}'
+    else:listen=f'listeners.tcp {{ bind = "127.0.0.1:{port}" }}'
     conf.write_text(f"""system {{ enable_ipc_internal = false }}
 mqtt {{
  max_packet_size = 1MB
@@ -57,7 +66,7 @@ mqtt {{
  retry_interval = {args.retry_interval}s
  batch_resend = true
 }}
-listeners.tcp {{ bind = "127.0.0.1:{port}" }}
+{listen}
 auth {{ allow_anonymous = true }}
 sqlite {{
  disk_cache_size = 1500000
@@ -83,12 +92,12 @@ log {{ to = [console], level = warn }}
             try:proc.wait(timeout=8)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
         proc=None
-    result={'events':args.events,'restart':args.restart,'burst':args.burst,'both_offline':args.both_offline,'retry_interval_seconds':args.retry_interval}
+    result={'transport':args.transport,'events':args.events,'restart':args.restart,'burst':args.burst,'both_offline':args.both_offline,'retry_interval_seconds':args.retry_interval}
     try:
         start()
         if not args.both_offline:
-            A, gotA=client('online-A',port,True,manual=True);clients.append(A)
-        P,_=client('publisher',port);clients.append(P)
+            A, gotA=client('online-A',port,True,manual=True,transport=args.transport,cert=cert);clients.append(A)
+        P,_=client('publisher',port,transport=args.transport,cert=cert);clients.append(P)
         pubs=[]
         for i in range(args.events):
             pub=P.publish('fixture/shared',str(i),qos=2)
@@ -121,14 +130,14 @@ log {{ to = [console], level = warn }}
             result['before_first_ack']=counts(root)
         if args.restart:stop();start()
         if args.both_offline:
-            A,gotA=client('online-A',port,True);clients.append(A)
+            A,gotA=client('online-A',port,True,transport=args.transport,cert=cert);clients.append(A)
             eventually(lambda:len(set(e[0] for e in gotA))==args.events, max(3*args.retry_interval+10,min(240,args.events*.12+3*args.retry_interval+10)))
             stop_client(A);clients=[]
         time.sleep(.5)
         result['after_online_ack']=counts(root)
         result['online_unique']=len(set(e[0] for e in gotA))
         result['online_duplicates']=len(gotA)-result['online_unique']
-        B,gotB=client('offline-B',port,True);clients.append(B)
+        B,gotB=client('offline-B',port,True,transport=args.transport,cert=cert);clients.append(B)
         eventually(lambda:len(set(e[0] for e in gotB))==args.events, max(3*args.retry_interval+10,min(240,args.events*0.15+3*args.retry_interval+10)))
         result['offline_unique']=len(set(e[0] for e in gotB))
         result['offline_duplicates']=len(gotB)-result['offline_unique']
