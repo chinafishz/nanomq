@@ -49,7 +49,7 @@ def client(cid, port, sub=False, manual=False, transport="tcp", cert=None):
 def stop_client(c):
     c.disconnect();c.loop_stop()
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--binary',required=True);ap.add_argument('--events',type=int,default=1);ap.add_argument('--restart',action='store_true');ap.add_argument("--transport",choices=["tcp","ws","tls"],default="tcp");ap.add_argument("--retry-interval",type=int,default=10,choices=range(1,61),metavar="SECONDS");ap.add_argument("--burst",action="store_true");ap.add_argument("--both-offline",action="store_true");ap.add_argument("--out",required=True);args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--binary',required=True);ap.add_argument('--events',type=int,default=1);ap.add_argument('--restart',action='store_true');ap.add_argument("--transport",choices=["tcp","ws","tls"],default="tcp");ap.add_argument("--retry-interval",type=int,default=10,choices=range(1,61),metavar="SECONDS");ap.add_argument("--burst",action="store_true");ap.add_argument("--hold-window",action="store_true");ap.add_argument("--delivery-timeout",type=int,default=180);ap.add_argument("--both-offline",action="store_true");ap.add_argument("--out",required=True);args=ap.parse_args()
     root=pathlib.Path(args.out).resolve();root.mkdir(parents=True,exist_ok=False);port=free_port()
     conf=root/'nanomq.conf'
     cert=root/'cert.pem'
@@ -92,7 +92,7 @@ log {{ to = [console], level = warn }}
             try:proc.wait(timeout=8)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
         proc=None
-    result={'transport':args.transport,'events':args.events,'restart':args.restart,'burst':args.burst,'both_offline':args.both_offline,'retry_interval_seconds':args.retry_interval}
+    result={'transport':args.transport,'events':args.events,'restart':args.restart,'burst':args.burst,'hold_window':args.hold_window,'both_offline':args.both_offline,'retry_interval_seconds':args.retry_interval}
     try:
         start()
         if not args.both_offline:
@@ -101,7 +101,7 @@ log {{ to = [console], level = warn }}
         pubs=[]
         for i in range(args.events):
             pub=P.publish('fixture/shared',str(i),qos=2)
-            if args.both_offline or (args.burst and i>0):
+            if args.both_offline or args.hold_window or (args.burst and i>0):
                 pubs.append(pub)
                 continue
             pub.wait_for_publish(10)
@@ -122,8 +122,23 @@ log {{ to = [console], level = warn }}
         for pub in pubs:
             pub.wait_for_publish(30)
             if not pub.is_published():raise RuntimeError('burst publisher missed ACK')
+        if args.hold_window:
+            eventually(lambda:len(set(e[0] for e in gotA))>=min(args.events,16),10)
+            # Do not ACK until two timer intervals elapsed: force full
+            # downlink window under real QoS2 traffic.
+            time.sleep(2*args.retry_interval+1)
+            result['held_window_unique']=len(set(e[0] for e in gotA))
+            result['held_window_total_callbacks']=len(gotA)
+            result['held_window_db']=counts(root)
+            def receive(c,u,m):
+                gotA.append((int(m.payload),m.mid,m.qos))
+                c.ack(m.mid,m.qos)
+            A.on_message=receive
+            for mid,qos in sorted(set((e[1],e[2]) for e in gotA)):
+                A.ack(mid,qos)
+            result['held_window_limit_pass']=result['held_window_unique']==min(args.events,16)
         if not args.both_offline:
-            eventually(lambda:len(set(e[0] for e in gotA))==args.events, max(3*args.retry_interval+10,min(240,args.events*.12+3*args.retry_interval+10)))
+            eventually(lambda:len(set(e[0] for e in gotA))==args.events, args.delivery_timeout)
         for c in clients:stop_client(c)
         clients=[]
         if args.both_offline:
@@ -131,18 +146,23 @@ log {{ to = [console], level = warn }}
         if args.restart:stop();start()
         if args.both_offline:
             A,gotA=client('online-A',port,True,transport=args.transport,cert=cert);clients.append(A)
-            eventually(lambda:len(set(e[0] for e in gotA))==args.events, max(3*args.retry_interval+10,min(240,args.events*.12+3*args.retry_interval+10)))
+            eventually(lambda:len(set(e[0] for e in gotA))==args.events, args.delivery_timeout)
             stop_client(A);clients=[]
         time.sleep(.5)
         result['after_online_ack']=counts(root)
         result['online_unique']=len(set(e[0] for e in gotA))
         result['online_duplicates']=len(gotA)-result['online_unique']
         B,gotB=client('offline-B',port,True,transport=args.transport,cert=cert);clients.append(B)
-        eventually(lambda:len(set(e[0] for e in gotB))==args.events, max(3*args.retry_interval+10,min(240,args.events*0.15+3*args.retry_interval+10)))
+        eventually(lambda:len(set(e[0] for e in gotB))==args.events, args.delivery_timeout)
+        # Wait for final ACK processing and take counts after a stable
+        # final receipt observation, not before the fixed settling delay.
+        eventually(lambda:counts(root) and not counts(root)['rows'], min(30,args.delivery_timeout))
+        time.sleep(1)
+        stop_client(B);clients=[]
         result['offline_unique']=len(set(e[0] for e in gotB))
         result['offline_duplicates']=len(gotB)-result['offline_unique']
         result['missing']=sorted(set(range(args.events))-set(e[0] for e in gotB))
-        time.sleep(.5);result['after_offline_ack']=counts(root)
+        result['after_offline_ack']=counts(root)
         result['unique_delivery_pass']=result['online_unique']==args.events and not result['missing']
         post_a=result['after_online_ack'];post_b=result['after_offline_ack']
         result['reference_integrity_pass']=bool(post_a and post_b and post_a['dangling']==0 and post_b['dangling']==0 and post_a['bodies']==args.events and post_a['rows']==[('offline-B',args.events,0)] and post_b['rows']==[] and post_b['bodies']==0)
@@ -153,7 +173,7 @@ log {{ to = [console], level = warn }}
             return {event:pids for event,pids in seen.items() if len(pids)>1}
         result['online_repeated_packet_ids']=repeated(gotA)
         result['offline_repeated_packet_ids']=repeated(gotB)
-        result['pass']=result['unique_delivery_pass'] and result['reference_integrity_pass'] and result['no_duplicates_pass']
+        result['pass']=result['unique_delivery_pass'] and result['reference_integrity_pass'] and result['no_duplicates_pass'] and (not args.hold_window or result['held_window_limit_pass'])
     except Exception as e:
         result['error']=str(e);result['pass']=False
     finally:

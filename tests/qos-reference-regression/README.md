@@ -51,3 +51,16 @@ packet-id exhaustion, bounded queue capacity, and source/consumer durability mus
 be verified separately. A 1000-event stress probe with 1s retry observed complete
 unique delivery but duplicate application callbacks; this candidate is not a
 claim of end-to-end exactly-once or full bidirectional acceptance.
+
+### Forced window saturation
+```sh
+python tests/qos-reference-regression/probe.py --binary "$PWD/build/nanomq/nanomq" --out /tmp/qos-ref-held --events 100 --hold-window --restart
+```
+The online consumer deliberately delays PUBCOMP while its 16 slots are full for
+two retry intervals, then acknowledges and the other consumer reconnects.
+In one repeated run of the patched broker, both consumed all 100 unique events
+and no missing body references remained, but the online client received 16
+duplicate callbacks with the same packet IDs. The strict duplicate gate fails.
+This demonstrates that reference cleanup is a separable fix, not a complete
+QoS2 protocol/retransmission correction. The diagnostic waits for final receipts
+and ACK processing before reconciling unique events.
